@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:drift/native.dart';
 import 'package:xfin/l10n/app_localizations.dart';
 
+import 'package:share_plus/share_plus.dart';
 import 'package:xfin/utils/db_backup.dart';
 import 'package:xfin/database/app_database.dart';
 
@@ -19,7 +20,6 @@ void main() {
   late Directory tempDir;
 
   const filePickerChannel = MethodChannel('plugins.flutter.io/file_picker');
-  const fileSaverChannel = MethodChannel('flutter_file_saver');
   const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
   const flutterToastChannel = MethodChannel('PonnamKarthik/fluttertoast');
 
@@ -42,11 +42,6 @@ void main() {
       return null;
     });
 
-    // file_saver fake
-    messenger.setMockMethodCallHandler(fileSaverChannel, (call) async {
-      return true;
-    });
-
     // file_picker fake default: user cancels
     messenger.setMockMethodCallHandler(filePickerChannel, (call) async {
       return null;
@@ -57,32 +52,75 @@ void main() {
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(flutterToastChannel, null);
     messenger.setMockMethodCallHandler(filePickerChannel, null);
-    messenger.setMockMethodCallHandler(fileSaverChannel, null);
     messenger.setMockMethodCallHandler(pathProviderChannel, null);
 
     await tempDir.delete(recursive: true);
   });
 
   group('DbBackup.exportAndShareDatabase', () {
-    test('returns silently if db file does not exist', () async {
-      final dbFile = File(p.join(tempDir.path, 'db.sqlite'));
-      if (await dbFile.exists()) await dbFile.delete();
+    late AppDatabase database;
+    late List<ShareParams> sharedParams;
+    final originalShareFiles = DbBackup.shareFiles;
 
-      await DbBackup.exportAndShareDatabase(fakeContext, l10n);
-      // nothing to assert; test passes if no exception
+    setUp(() {
+      database = AppDatabase(NativeDatabase.memory());
+      sharedParams = [];
     });
 
-    test('exports database successfully (or reports failure) and shows a toast', () async {
-      final dbFile = File(p.join(tempDir.path, 'db.sqlite'));
-      await dbFile.writeAsBytes(Uint8List.fromList([1, 2, 3]));
+    tearDown(() async {
+      DbBackup.shareFiles = originalShareFiles;
+      await database.close();
+    });
 
-      await DbBackup.exportAndShareDatabase(fakeContext, l10n);
+    void stubShare(ShareResultStatus status) {
+      DbBackup.shareFiles = (params) async {
+        sharedParams.add(params);
+        return ShareResult('raw', status);
+      };
+    }
 
-      // Platform plugin behaviour in tests can vary; accept either success or (platform) failure toast.
-      expect(
-        l10n.messages,
-        anyOf(contains('fileSavedSuccessfully'), contains('exportFailed')),
-      );
+    test('creates a valid SQLite snapshot and opens the share sheet', () async {
+      stubShare(ShareResultStatus.success);
+
+      await DbBackup.exportAndShareDatabase(fakeContext, database, l10n);
+
+      expect(sharedParams, hasLength(1));
+      final sharedFile = File(sharedParams.single.files!.single.path);
+      expect(await sharedFile.exists(), isTrue);
+      expect(p.basename(sharedFile.path), endsWith('-xfin-db-backup.sqlite'));
+      final header = await sharedFile.openRead(0, 15).first;
+      expect(String.fromCharCodes(header), 'SQLite format 3');
+      expect(sharedParams.single.subject, 'XFin Backup');
+      expect(sharedParams.single.sharePositionOrigin, isNull);
+      expect(l10n.messages, contains('fileSavedSuccessfully'));
+    });
+
+    test('shows no toast when the share sheet is dismissed', () async {
+      stubShare(ShareResultStatus.dismissed);
+
+      await DbBackup.exportAndShareDatabase(fakeContext, database, l10n);
+
+      expect(sharedParams, hasLength(1));
+      expect(l10n.messages, isEmpty);
+    });
+
+    test('reports failure when sharing throws', () async {
+      DbBackup.shareFiles = (_) async => throw Exception('share failed');
+
+      await DbBackup.exportAndShareDatabase(fakeContext, database, l10n);
+
+      expect(l10n.messages, contains('exportFailed'));
+    });
+
+    test('createBackupFile removes previous exports', () async {
+      final firstExport = await DbBackup.createBackupFile(database);
+      final staleFile = File(p.join(firstExport.parent.path, 'stale.sqlite'));
+      await staleFile.writeAsBytes([1, 2, 3]);
+
+      final secondExport = await DbBackup.createBackupFile(database);
+
+      expect(await staleFile.exists(), isFalse);
+      expect(await secondExport.exists(), isTrue);
     });
   });
 

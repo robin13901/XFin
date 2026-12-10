@@ -89,7 +89,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _exportDb(BuildContext context, AppLocalizations l10n) async {
-    await DbBackup.exportAndShareDatabase(context, l10n);
+    final currentDb = context.read<DatabaseProvider>().db;
+    await DbBackup.exportAndShareDatabase(context, currentDb, l10n);
   }
 
   Future<void> _importDb(BuildContext context, AppLocalizations l10n) async {

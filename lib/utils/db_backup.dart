@@ -1,10 +1,10 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_file_saver/flutter_file_saver.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:xfin/l10n/app_localizations.dart';
 import 'package:xfin/utils/format.dart';
 import 'package:xfin/utils/global_constants.dart';
@@ -21,18 +21,64 @@ class DbBackup {
     return File(p.join(dir.path, _dbFileName));
   }
 
+  static const _exportDirectoryName = 'xfin-export';
+
+  /// Signature of the share-sheet call; injectable for tests.
+  @visibleForTesting
+  static Future<ShareResult> Function(ShareParams params) shareFiles =
+      (params) => SharePlus.instance.share(params);
+
+  /// Writes a consistent snapshot of [database] into a temporary file via
+  /// `VACUUM INTO` (includes pending WAL content) and opens the system share
+  /// sheet. On iOS this offers "In Dateien sichern", OneDrive, AirDrop etc.
   static Future<void> exportAndShareDatabase(
-      BuildContext context, AppLocalizations l10n) async {
+      BuildContext context, AppDatabase database, AppLocalizations l10n) async {
+    final shareOrigin = _shareOriginOf(context);
     try {
-      final dbFile = await _localDbFile();
-      if (!await dbFile.exists()) return;
-      final bytes = await dbFile.readAsBytes();
-      final name = '${dateTimeToString(DateTime.now())}-xfin-db-backup.sqlite';
-      await FlutterFileSaver().writeFileAsBytes(fileName: name, bytes: bytes);
-      showToast2(l10n.fileSavedSuccessfully);
+      final exportFile = await createBackupFile(database);
+      final result = await shareFiles(ShareParams(
+        files: [XFile(exportFile.path)],
+        subject: 'XFin Backup',
+        sharePositionOrigin: shareOrigin,
+      ));
+      if (result.status == ShareResultStatus.success) {
+        showToast2(l10n.fileSavedSuccessfully);
+      }
     } catch (_) {
       showToast2(l10n.exportFailed);
     }
+  }
+
+  /// Creates the backup file in a dedicated temp folder, removing older
+  /// exports first so temporary storage does not grow over time.
+  @visibleForTesting
+  static Future<File> createBackupFile(AppDatabase database) async {
+    final temporaryDirectory = await getTemporaryDirectory();
+    final exportDirectory =
+        Directory(p.join(temporaryDirectory.path, _exportDirectoryName));
+    if (await exportDirectory.exists()) {
+      await exportDirectory.delete(recursive: true);
+    }
+    await exportDirectory.create(recursive: true);
+
+    final fileName =
+        '${dateTimeToString(DateTime.now())}-xfin-db-backup.sqlite';
+    final exportFile = File(p.join(exportDirectory.path, fileName));
+    await database.customStatement('VACUUM INTO ?', [exportFile.path]);
+    return exportFile;
+  }
+
+  /// Anchor rectangle for the share popover (required on iPad).
+  static Rect? _shareOriginOf(BuildContext context) {
+    try {
+      final renderObject = context.findRenderObject();
+      if (renderObject is RenderBox && renderObject.hasSize) {
+        return renderObject.localToGlobal(Offset.zero) & renderObject.size;
+      }
+    } catch (_) {
+      // Context without render object (e.g. tests) – no anchor needed.
+    }
+    return null;
   }
 
   /// Performs only the pickFiles call and forwards the result for processing.
